@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>批次详情 · 投递台</title>
+  <link rel="stylesheet" href="/styles.css"/>
+  <script src="/common.js"></script>
+</head>
+<body>
+<header class="顶栏">
+    <div class="牌">投递台</div>
+    <nav>
+      <a href="/">投递台</a>
+      <a href="/端点名册.html">端点名册</a>
+      <a href="/事件队列.html">事件队列</a>
+      <a href="/投递流水.html">投递流水</a>
+      <a href="/死信匣.html">死信匣</a>
+      <a href="/签名规.html">签名规</a>
+      <a href="/投递互证.html">投递互证</a>
+      <a href="/事件详情.html">事件详情</a>
+      <a href="/批次详情.html" class="亮">批次详情</a>
+    </nav>
+    <button class="按钮 次" type="button" onclick="fetch('/api/登出',{method:'POST'}).then(()=>location.href='/login')">退出</button>
+  </header>
+  <main class="主区">
+    <header class="页头">
+      <h1>批次详情</h1>
+      <p>Webhook 投递控制台 · 应用开发全栈 · 非工单客服</p>
+    </header>
+
+<section class="卷">
+  <label>批次键</label><input id="批次键" placeholder="批-... 或 十二件半边批"/>
+  <p class="消息" id="消息"></p>
+  <button class="按钮" type="button" id="查">查批次</button>
+</section>
+<section class="卷"><div id="头" class="说明"></div><div id="刀"></div></section>
+<section class="卷"><div class="表绕"><table><thead><tr><th>批次键</th><th>轨</th><th>件/边</th><th>状态</th><th>前批指纹</th><th>边界指纹</th></tr></thead><tbody id="表"></tbody></table></div></section>
+<section class="卷"><div class="表绕"><table><thead><tr><th>边号</th><th>事件号</th><th>序号</th></tr></thead><tbody id="边表"></tbody></table></div></section>
+
+  </main>
+
+<script>
+async function 刷() {
+  const 键 = document.getElementById('批次键').value.trim();
+  if (!键) return;
+  const tb = document.getElementById('表'); tb.innerHTML='';
+  const bt = document.getElementById('边表'); bt.innerHTML='';
+  document.getElementById('头').textContent = '';
+  document.getElementById('刀').innerHTML = '';
+  try {
+    const b = await 投递台.getJSON('/api/批次/'+encodeURIComponent(键));
+    document.getElementById('头').textContent = (b.轨 === '活' ? '整批（活轨）' : '半批（只读归档轨）')
+      + ' · 批次键 ' + b.批次键;
+    const tr = 投递台.行('<td>'+投递台.安全文本(b.批次键)+'</td><td>'+投递台.安全文本(b.轨)+'</td><td></td><td>'+投递台.安全文本(b.批次?.状态)+'</td><td>'+投递台.安全文本(b.批次?.前批指纹)+'</td><td>'+投递台.安全文本(b.批次?.边界指纹 || '—')+'</td>');
+    tr.children[2].appendChild(投递台.件边(b.件数, b.边数));
+    tb.appendChild(tr);
+    for (const e of b.边) {
+      bt.appendChild(投递台.行('<td>'+投递台.安全文本(e.边号)+'</td><td>'+投递台.安全文本(e.事件号)+'</td><td>'+投递台.安全文本(e.序号)+'</td>'));
+    }
+    if (b.批次?.物化包) {
+      const d = document.createElement('pre'); d.className='说明'; d.textContent = b.批次.物化包;
+      document.getElementById('刀').appendChild(d);
+    }
+  } catch (e) { document.getElementById('消息').textContent = e.message; }
+}
+document.getElementById('查').onclick = 刷;
+</script>
+
+</body>
+</html>

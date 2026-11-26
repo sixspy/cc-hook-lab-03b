@@ -4,6 +4,7 @@ from pathlib import Path
 from flask import Flask, jsonify, redirect, request, send_from_directory
 
 from app import seed
+from app.db import 连接
 from app.services import 会话, 入队, 投递, 死信, 重试, 互证, 端点, 夹具, 说明, 签名目录
 
 _STATIC = Path(__file__).resolve().parent / "static"
@@ -161,12 +162,46 @@ def create_app() -> Flask:
     def api_夹具入队(name):
         try:
             体 = 夹具.读取(name)
-            out = [入队.建事件(item) for item in 体.get("事件", [])]
-            return jsonify({"入队": out})
         except FileNotFoundError:
             return jsonify({"错误": name}), 404
+        形态 = str(request.args.get("形态") or (request.get_json(force=True, silent=True) or {}).get("形态") or "影子归档")
+        try:
+            rep = 入队.切批(体, 形态=形态)
         except ValueError as e:
             return jsonify({"错误": str(e)}), 400
+        return jsonify({"切批": rep})
+
+    @app.get("/api/批次")
+    def api_批次():
+        轨 = str(request.args.get("轨") or "活")
+        return jsonify({"轨": 轨, "批次": 签名目录.批次列表(轨=轨), "边界": 签名目录.当前边界()})
+
+    @app.get("/api/批次/归档")
+    def api_批次归档():
+        return jsonify({"归档": 签名目录.归档列表()})
+
+    @app.get("/api/批次/<batch_key>")
+    def api_批次详情(batch_key):
+        conn = 连接()
+        try:
+            完整 = conn.execute("SELECT * FROM 批次边界 WHERE 批次键=?", (batch_key,)).fetchone()
+            影子 = conn.execute("SELECT * FROM 批次影子 WHERE 批次键=?", (batch_key,)).fetchone()
+            边 = conn.execute("SELECT * FROM 批次边 WHERE 批次键=? ORDER BY 序号", (batch_key,)).fetchall()
+        finally:
+            conn.close()
+        if not 完整 and not 影子:
+            return jsonify({"错误": "无此批次"}), 404
+        件数 = int(完整["件数"]) if 完整 else (int(影子["期望件数"]) if 影子 else 0)
+        边数 = len(边) if 完整 else (int(影子["影子边数"]) if 影子 else 0)
+        return jsonify({
+            "批次键": batch_key,
+            "轨": "活" if 完整 else "归档",
+            "件数": 件数,
+            "边数": 边数,
+            "同生同灭": bool(完整) and 件数 == 边数,
+            "批次": dict(完整) if 完整 else dict(影子),
+            "边": [dict(e) for e in 边],
+        })
 
     @app.get("/api/空桩")
     def api_空桩():

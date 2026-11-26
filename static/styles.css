@@ -123,3 +123,9 @@
     .登录壳 { grid-template-columns: 1fr; }
     .登录左 { padding: 28px; }
   }
+  .件边 { display: inline-flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; }
+  .件边 .件, .件边 .边 { font-weight: 600; color: var(--靛); }
+  .件边 .刀 { opacity: 0.45; }
+  tr.归档行 { background: #faf1ec; }
+  tr.归档行 td { opacity: 0.85; }
+  .徽章.半边 { background: #fee2e2; color: var(--险); }

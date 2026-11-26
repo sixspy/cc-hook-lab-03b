@@ -27,7 +27,8 @@ CREATE TABLE IF NOT EXISTS 事件 (
   优先级 TEXT NOT NULL DEFAULT '普通',
   状态 TEXT NOT NULL DEFAULT '待投',
   入队时 TEXT NOT NULL,
-  更新时 TEXT NOT NULL
+  更新时 TEXT NOT NULL,
+  批次键 TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS 投递尝试 (
   尝试号 TEXT PRIMARY KEY,
@@ -68,6 +69,43 @@ CREATE TABLE IF NOT EXISTS 操作留痕 (
   事件号 TEXT NOT NULL DEFAULT '',
   详情 TEXT NOT NULL DEFAULT ''
 );
+-- 物化包：这一刀的边界行与边界指纹。只增不改，后来的批次拒回刷。
+CREATE TABLE IF NOT EXISTS 批次边界 (
+  边界号 INTEGER PRIMARY KEY AUTOINCREMENT,
+  批次键 TEXT NOT NULL,
+  前批指纹 TEXT NOT NULL,
+  边界指纹 TEXT NOT NULL UNIQUE,
+  件数 INTEGER NOT NULL,
+  边数 INTEGER NOT NULL,
+  状态 TEXT NOT NULL DEFAULT '本批边已齐',
+  物化包 TEXT NOT NULL DEFAULT '{}',
+  时刻 TEXT NOT NULL
+);
+-- 活边表：与事件同事务落，件数必须等于边数。
+CREATE TABLE IF NOT EXISTS 批次边 (
+  边号 INTEGER PRIMARY KEY AUTOINCREMENT,
+  批次键 TEXT NOT NULL,
+  事件号 TEXT NOT NULL,
+  序号 INTEGER NOT NULL
+);
+-- 只读归档轨：完整批与半批双写两轨，半批只在此轨可见。
+CREATE TABLE IF NOT EXISTS 批次影子 (
+  影子号 INTEGER PRIMARY KEY AUTOINCREMENT,
+  批次键 TEXT NOT NULL,
+  前批指纹 TEXT NOT NULL DEFAULT '',
+  期望件数 INTEGER NOT NULL,
+  影子边数 INTEGER NOT NULL,
+  轨 TEXT NOT NULL DEFAULT '活',
+  状态 TEXT NOT NULL DEFAULT '本批边已齐',
+  时刻 TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS 影子边 (
+  边号 INTEGER PRIMARY KEY AUTOINCREMENT,
+  影子号 INTEGER NOT NULL,
+  事件号 TEXT NOT NULL,
+  序号 INTEGER NOT NULL,
+  FOREIGN KEY (影子号) REFERENCES 批次影子(影子号)
+);
 """
 
 
@@ -75,56 +113,67 @@ def 此刻() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _迁移(conn) -> None:
+    """旧库补列：事件批次键。空串表示非批次单件入队。"""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(事件)").fetchall()}
+    if "批次键" not in cols:
+        conn.execute("ALTER TABLE 事件 ADD COLUMN 批次键 TEXT NOT NULL DEFAULT ''")
+
+
 def 初始化库() -> None:
     conn = 连接()
-    conn.executescript(建表)
-    if conn.execute("SELECT COUNT(*) AS c FROM 用户").fetchone()["c"] == 0:
-        conn.execute("INSERT INTO 用户(账号,密码哈希,角色) VALUES (?,?,?)", ("admin", "123456", "管理员"))
-    if conn.execute("SELECT COUNT(*) AS c FROM 签名规").fetchone()["c"] == 0:
-        for k, v in {
-            "最大重试": "3",
-            "产品名": "投递台",
-            "主链": "端点登记→事件入队→签名投递→失败重试与死信→投递账互证",
-            "签名算法": "HMAC-SHA256",
-            "超时秒": "5",
-        }.items():
-            conn.execute("INSERT INTO 签名规(键,值) VALUES (?,?)", (k, v))
-    if conn.execute("SELECT COUNT(*) AS c FROM 投递端点").fetchone()["c"] == 0:
-        for row in [
-            ("ep-billing", "账单回调", "https://example.local/hooks/billing", "v1", 1, "账务"),
-            ("ep-notify", "通知回调", "https://example.local/hooks/notify", "v1", 1, "通知"),
-            ("ep-audit", "审计回调", "https://example.local/hooks/audit", "v2", 1, "审计"),
-            ("ep-legacy", "旧版回调", "https://example.local/hooks/legacy", "v1", 0, "停用"),
-            ("ep-partner", "合作方回调", "https://partner.local/ingest", "v1", 1, "外部"),
-        ]:
+    try:
+        conn.executescript(建表)
+        _迁移(conn)
+        if conn.execute("SELECT COUNT(*) AS c FROM 用户").fetchone()["c"] == 0:
+            conn.execute("INSERT INTO 用户(账号,密码哈希,角色) VALUES (?,?,?)", ("admin", "123456", "管理员"))
+        if conn.execute("SELECT COUNT(*) AS c FROM 签名规").fetchone()["c"] == 0:
+            for k, v in {
+                "最大重试": "3",
+                "产品名": "投递台",
+                "主链": "端点登记→事件入队→签名投递→失败重试与死信→投递账互证",
+                "签名算法": "HMAC-SHA256",
+                "超时秒": "5",
+                "切批形态": "影子归档",
+            }.items():
+                conn.execute("INSERT INTO 签名规(键,值) VALUES (?,?)", (k, v))
+        if conn.execute("SELECT COUNT(*) AS c FROM 投递端点").fetchone()["c"] == 0:
+            for row in [
+                ("ep-billing", "账单回调", "https://example.local/hooks/billing", "v1", 1, "账务"),
+                ("ep-notify", "通知回调", "https://example.local/hooks/notify", "v1", 1, "通知"),
+                ("ep-audit", "审计回调", "https://example.local/hooks/audit", "v2", 1, "审计"),
+                ("ep-legacy", "旧版回调", "https://example.local/hooks/legacy", "v1", 0, "停用"),
+                ("ep-partner", "合作方回调", "https://partner.local/ingest", "v1", 1, "外部"),
+            ]:
+                conn.execute(
+                    "INSERT INTO 投递端点(端点键,名称,回调URL,密钥版本,启用,说明) VALUES (?,?,?,?,?,?)",
+                    row,
+                )
+        if conn.execute("SELECT COUNT(*) AS c FROM 事件").fetchone()["c"] == 0:
+            t = 此刻()
+            for row in [
+                ("EVT-demo-01", "invoice.paid", "ep-billing", "invoice=1001", "普通", "待投"),
+                ("EVT-demo-02", "user.created", "ep-notify", "user=u42", "普通", "投递中"),
+                ("EVT-demo-03", "order.refund", "ep-audit", "order=908", "紧急", "待投"),
+                ("EVT-demo-04", "user.updated", "ep-notify", "user=u7", "低", "已投递"),
+                ("EVT-demo-05", "invoice.failed", "ep-billing", "invoice=1002", "普通", "死信"),
+            ]:
+                conn.execute(
+                    "INSERT INTO 事件(事件号,事件类型,端点键,载荷摘要,优先级,状态,入队时,更新时) VALUES (?,?,?,?,?,?,?,?)",
+                    (*row, t, t),
+                )
             conn.execute(
-                "INSERT INTO 投递端点(端点键,名称,回调URL,密钥版本,启用,说明) VALUES (?,?,?,?,?,?)",
-                row,
+                "INSERT INTO 投递尝试(尝试号,事件号,端点键,签名摘要,状态,响应码,说明,投递时) VALUES (?,?,?,?,?,?,?,?)",
+                ("TRY-demo-01", "EVT-demo-04", "ep-notify", "sig-demo", "成功", 200, "ok", t),
             )
-    if conn.execute("SELECT COUNT(*) AS c FROM 事件").fetchone()["c"] == 0:
-        t = 此刻()
-        for row in [
-            ("EVT-demo-01", "invoice.paid", "ep-billing", "invoice=1001", "普通", "待投"),
-            ("EVT-demo-02", "user.created", "ep-notify", "user=u42", "普通", "投递中"),
-            ("EVT-demo-03", "order.refund", "ep-audit", "order=908", "紧急", "待投"),
-            ("EVT-demo-04", "user.updated", "ep-notify", "user=u7", "低", "已投递"),
-            ("EVT-demo-05", "invoice.failed", "ep-billing", "invoice=1002", "普通", "死信"),
-        ]:
             conn.execute(
-                "INSERT INTO 事件(事件号,事件类型,端点键,载荷摘要,优先级,状态,入队时,更新时) VALUES (?,?,?,?,?,?,?,?)",
-                (*row, t, t),
+                "INSERT INTO 死信(死信号,事件号,端点键,失败次数,末次原因,状态,入匣时) VALUES (?,?,?,?,?,?,?)",
+                ("DL-demo-01", "EVT-demo-05", "ep-billing", 3, "连接超时", "待处置", t),
             )
-        conn.execute(
-            "INSERT INTO 投递尝试(尝试号,事件号,端点键,签名摘要,状态,响应码,说明,投递时) VALUES (?,?,?,?,?,?,?,?)",
-            ("TRY-demo-01", "EVT-demo-04", "ep-notify", "sig-demo", "成功", 200, "ok", t),
-        )
-        conn.execute(
-            "INSERT INTO 死信(死信号,事件号,端点键,失败次数,末次原因,状态,入匣时) VALUES (?,?,?,?,?,?,?)",
-            ("DL-demo-01", "EVT-demo-05", "ep-billing", 3, "连接超时", "待处置", t),
-        )
-        conn.execute(
-            "INSERT INTO 操作留痕(时刻,操作,事件号,详情) VALUES (?,?,?,?)",
-            (t, "种子", "", "初始化投递台样例"),
-        )
-    conn.commit()
-    conn.close()
+            conn.execute(
+                "INSERT INTO 操作留痕(时刻,操作,事件号,详情) VALUES (?,?,?,?)",
+                (t, "种子", "", "初始化投递台样例"),
+            )
+        conn.commit()
+    finally:
+        conn.close()
